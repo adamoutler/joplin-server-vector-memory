@@ -275,3 +275,155 @@ def test_config_caching():
 
     os.close(fd)
     os.remove(path)
+
+
+def _extract_user_display(tool_result):
+    """Helper to extract the audience=['user'] TextContent text from an MCP tool result."""
+    for item in tool_result:
+        if (
+            getattr(item, "annotations", None)
+            and "user" in (item.annotations.audience or [])
+        ):
+            return item.text
+    raise AssertionError("No audience=['user'] TextContent found in tool result")
+
+
+def test_search_display_includes_note_id_and_enables_get(temp_db, mock_ollama):
+    """Regression test for BUG-JOPLIN-MCP-001: display output must include note_id,
+    strip CRLF/OneNote headers, use real newlines, and allow direct joplin_notes_get."""
+    import re
+
+    onenote_body = (
+        "Automation training\r\n"
+        "Friday, June 11, 2021\r\n"
+        "3:54 PM\r\n"
+        "Step 1: learn to code with Python automation scripts and CI pipelines."
+    )
+    created1 = extract_result(remember("Automation training\r", onenote_body))
+    expected_id = created1["id"]
+    extract_result(
+        remember(
+            "Verizon onboarding\r",
+            "AM\r\nClick here to learn to code in the onboarding portal.",
+        )
+    )
+
+    raw_response = search_notes('"learn to code"', alpha=0.0, limit=10)
+    assistant_results = extract_result(raw_response)
+    display_str = _extract_user_display(raw_response)
+
+    # 1. No raw CR or double-escaped literal \n in display output or titles
+    assert "\r" not in display_str
+    assert "\\n" not in display_str
+    assert "\n" in display_str  # Real newline separates multiple hits
+    for item in assistant_results:
+        assert "\r" not in item["title"]
+
+    # 2. note_id is explicitly included in display_str for every result
+    assert f"[id: {expected_id}] Automation training:" in display_str
+
+    # 3. Blurb skips OneNote duplicate title & timestamp headers to surface body text
+    auto_line = next(
+        line for line in display_str.split("\n") if expected_id in line
+    )
+    assert "learn to code" in auto_line
+    assert "Friday, June 11, 2021" not in auto_line
+    assert "3:54 PM" not in auto_line
+
+    # 4. Extracting note_id from display_str and calling get_note succeeds
+    match = re.search(r"\[id: ([0-9a-f]{32})\] Automation training:", display_str)
+    assert match is not None
+    fetched = extract_result(get_note(match.group(1)))
+    assert fetched["id"] == expected_id
+    assert "learn to code" in fetched["content"]
+
+
+def test_search_display_long_title_bounded_no_negative_slice(temp_db, mock_ollama):
+    """Ensure titles >= 78 chars do not trigger negative-slice runaway blurbs."""
+    long_title = (
+        "Nginx Proxy Manager - PR #5797 Long Title That Previously Triggered "
+        "Negative Slice Truncation Bug"
+    )
+    long_body = "Intro paragraph. " + ("word " * 500)
+    created = extract_result(remember(long_title, long_body))
+
+    raw_response = search_notes("Nginx Proxy Manager", alpha=0.0, limit=5)
+    display_str = _extract_user_display(raw_response)
+
+    assert f"[id: {created['id']}] {long_title}:" in display_str
+    blurb_part = display_str.split(f"{long_title}: ", 1)[1]
+    assert len(blurb_part) <= 240
+    assert blurb_part.endswith("...")
+
+
+def test_search_display_keyword_centered_blurb(temp_db, mock_ollama):
+    """For keyword/hybrid search (alpha < 1), blurb should center around query match."""
+    prefix_filler = "Background notes about general tooling and setup. " * 20
+    body = (
+        prefix_filler
+        + "Key section: learn to code with structured workflows. "
+        + ("Trailing info. " * 20)
+    )
+    created = extract_result(remember("Long Guide", body))
+
+    raw_response = search_notes('"learn to code"', alpha=0.0, limit=5)
+    display_str = _extract_user_display(raw_response)
+
+    assert f"[id: {created['id']}] Long Guide:" in display_str
+    blurb_part = display_str.split("Long Guide: ", 1)[1]
+    assert len(blurb_part) <= 240
+    assert "learn to code" in blurb_part
+    assert blurb_part.startswith("...")
+
+
+def test_get_note_and_resource_id_validation(temp_db, mock_ollama):
+    """Verify safe ID validation, hyphenated UUID normalization, and path-traversal rejection."""
+    from src.main import get_resource
+
+    created = extract_result(remember("UUID Test", "Body text"))
+    hex_id = created["id"]
+    hyphenated = (
+        f"{hex_id[:8]}-{hex_id[8:12]}-{hex_id[12:16]}-"
+        f"{hex_id[16:20]}-{hex_id[20:]}"
+    )
+
+    # Hyphenated UUID resolves to the 32-char hex note
+    fetched = extract_result(get_note(hyphenated))
+    assert fetched["id"] == hex_id
+    assert fetched["content"] == "Body text"
+
+    # Malicious / malformed note IDs are rejected cleanly
+    for bad_id in [
+        "../../etc/passwd",
+        "abc\r\ndef",
+        "",
+        "   ",
+        "x" * 200,
+        "id?foo=bar",
+    ]:
+        res = extract_result(get_note(bad_id))
+        assert res.get("error") == "Note not found"
+
+    # Path traversal in get_resource is blocked before calling node proxy
+    with patch("src.main._call_node_proxy") as mock_proxy:
+        for bad_res_id in ["../../status", "../notes/123/resources", "bad\nid", ""]:
+            out = get_resource(bad_res_id)
+            assert "Invalid resource_id" in out
+        mock_proxy.assert_not_called()
+
+    # Whitespace-padded resource_id uses sanitized URI in EmbeddedResource
+    from unittest.mock import MagicMock
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.headers = {"Content-Type": "application/pdf"}
+    mock_resp.content = b"%PDF-1.4"
+    with patch("src.main._call_node_proxy", return_value=mock_resp):
+        embedded = get_resource("  res_pdf_123\n")
+        assert str(embedded.resource.uri) == "joplin://resource/res_pdf_123"
+
+    # get_note sanitizes trailing CR in title for both assistant JSON and user display
+    cr_note = extract_result(remember("Legacy Title\r", "Some body"))
+    fetched_cr = get_note(cr_note["id"])
+    assert extract_result(fetched_cr)["title"] == "Legacy Title"
+    assert "\r" not in _extract_user_display(fetched_cr)

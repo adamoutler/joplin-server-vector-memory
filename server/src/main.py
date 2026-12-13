@@ -21,6 +21,7 @@ import base64
 import requests
 import dateparser
 import datetime
+from urllib.parse import quote
 from src.db import get_db_connection
 from sqlite_vec import serialize_float32
 from enum import Enum
@@ -459,6 +460,138 @@ def _merge_rrf_scores(
     return rrf_scores, notes_data
 
 
+_SAFE_ITEM_ID_RE = re.compile(r"\A[a-zA-Z0-9_-]{1,128}\Z")
+_UUID_HYPHEN_RE = re.compile(
+    r"\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
+_ONENOTE_HEADER_PATTERNS = (
+    # e.g. "Friday, June 11, 2021" or "June 11, 2021"
+    re.compile(
+        r"^(?:(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+)?"
+        r"(?:January|February|March|April|May|June|July|August|September|October|November|December|"
+        r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+\d{1,2},?\s+\d{4}$",
+        re.IGNORECASE,
+    ),
+    # e.g. "3:54 PM", "11:05:30 AM", "AM", "PM"
+    re.compile(r"^(?:\d{1,2}:\d{2}(?::\d{2})?\s*)?(?:AM|PM)$", re.IGNORECASE),
+    # e.g. "06/11/2021", "2021-06-11"
+    re.compile(r"^\d{1,4}[-/]\d{1,2}[-/]\d{1,4}$"),
+)
+_DISPLAY_BLURB_MAX_LEN = 240
+
+
+def _validate_item_id(item_id: Optional[str]) -> Optional[str]:
+    """Validate and trim a Joplin note/resource identifier to prevent path traversal or injection.
+
+    Returns the trimmed ID if it matches the safe character allowlist (1-128 chars of
+    alphanumerics, underscores, or hyphens), otherwise returns None.
+    """
+    if not isinstance(item_id, str):
+        return None
+    cleaned = item_id.strip()
+    if not _SAFE_ITEM_ID_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _sanitize_title(title: Optional[str]) -> str:
+    """Strip CRLF/newlines and collapse excess whitespace in a note title."""
+    if not title:
+        return "Untitled"
+    cleaned = re.sub(r"[\r\n]+", " ", str(title))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or "Untitled"
+
+
+def _strip_onenote_boilerplate(content: str, clean_title: str) -> str:
+    """Remove leading duplicate title and OneNote date/time header lines from note content.
+
+    Falls back to the normalized original content if stripping would remove all text.
+    """
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    idx = 0
+    title_stripped = False
+    title_lower = clean_title.lower()
+
+    while idx < len(lines):
+        line = lines[idx].strip()
+        if not line:
+            idx += 1
+            continue
+        if not title_stripped and line.lower() == title_lower:
+            title_stripped = True
+            idx += 1
+            continue
+        if any(pat.match(line) for pat in _ONENOTE_HEADER_PATTERNS):
+            idx += 1
+            continue
+        break
+
+    remainder = "\n".join(lines[idx:]).strip()
+    return remainder if remainder else normalized.strip()
+
+
+def _extract_display_blurb(
+    content: str,
+    clean_title: str,
+    query: str,
+    alpha: float,
+    max_len: int = _DISPLAY_BLURB_MAX_LEN,
+) -> str:
+    """Build a bounded, single-line display blurb for search results.
+
+    Strips CRLF and OneNote timestamp headers. For keyword/hybrid searches (alpha < 1.0),
+    centers the snippet window around the earliest query phrase or term match when found.
+    Guarantees the returned string is single-line and never exceeds max_len characters.
+    """
+    if not content or max_len <= 0:
+        return ""
+
+    stripped = _strip_onenote_boilerplate(content, clean_title)
+    cleaned = re.sub(r"\s+", " ", stripped).strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_len:
+        return cleaned
+
+    if max_len <= 3:
+        return cleaned[:max_len]
+
+    match_pos = -1
+    if alpha < 1.0 and query:
+        cleaned_lower = cleaned.lower()
+        # 1. Try quoted phrases first, then the unquoted full query
+        candidates = [
+            m.strip().lower() for m in re.findall(r'"([^"]+)"', query) if m.strip()
+        ]
+        unquoted = re.sub(r'["\'`]', " ", query).strip().lower()
+        if unquoted and unquoted not in candidates:
+            candidates.append(unquoted)
+        # 2. Fall back to individual query tokens (len >= 2)
+        tokens = [t.lower() for t in re.findall(r"\w+", unquoted) if len(t) >= 2]
+        candidates.extend(tokens)
+
+        for cand in candidates:
+            pos = cleaned_lower.find(cand)
+            if pos != -1:
+                match_pos = pos
+                break
+
+    if match_pos > max_len // 3:
+        start = max(0, match_pos - max_len // 3)
+        prefix = "..."
+        budget = max_len - len(prefix)
+        snippet = cleaned[start:]
+        if len(snippet) > budget:
+            if budget <= 3:
+                return prefix + snippet[:budget]
+            return prefix + snippet[: budget - 3].rstrip() + "..."
+        return prefix + snippet
+
+    return cleaned[: max_len - 3].rstrip() + "..."
+
+
 @mcp.tool(name="joplin_notes_search")
 def search_notes(
     query: str,
@@ -631,6 +764,7 @@ def search_notes(
         paged_rowids = sorted_rowids[start_idx : start_idx + limit]
 
         notes = []
+        display_lines = []
         for i, rowid in enumerate(paged_rowids):
             data = notes_data[rowid]
             note_id = data["id"]
@@ -639,11 +773,11 @@ def search_notes(
             elif isinstance(note_id, str):
                 note_id = note_id.replace("-", "")
 
-            # Create a simple blurb
+            # Create a simple blurb for assistant JSON (preserves <= 2003 char contract)
             content = data.get("content") or ""
             blurb = content[:2000] + "..." if len(content) > 2000 else content
 
-            title = data.get("title") or "Untitled"
+            title = _sanitize_title(data.get("title"))
 
             note_dict = {
                 "id": note_id,
@@ -659,20 +793,16 @@ def search_notes(
 
             notes.append(note_dict)
 
-        # Build optimized display string
-        display_lines = []
-        for n in notes:
-            # max 80 chars
-            title = n.get("title", "Untitled")
-            # remove newlines from blurb and truncate if necessary to keep the whole line <= 80
-            blurb = n.get("blurb", "").replace("\\n", " ")
-            prefix = f"- {title}: "
-            max_blurb_len = max(0, 80 - len(prefix))
-            if len(blurb) > max_blurb_len:
-                blurb = blurb[: max_blurb_len - 3] + "..."
-            display_lines.append(f"{prefix}{blurb}")
+            # Build compact, bounded user display line with explicit note_id
+            display_blurb = _extract_display_blurb(
+                content, title, query, alpha, max_len=_DISPLAY_BLURB_MAX_LEN
+            )
+            entry = f"- [id: {note_id}] {title}"
+            if display_blurb:
+                entry = f"{entry}: {display_blurb}"
+            display_lines.append(entry)
 
-        display_str = "\\n".join(display_lines) if display_lines else "No notes found."
+        display_str = "\n".join(display_lines) if display_lines else "No notes found."
 
         if not notes:
             auth_err = _check_auth_status()
@@ -723,8 +853,12 @@ def get_resource(resource_id: str) -> str | ImageContent | EmbeddedResource:
     """
     Get the contents of a specific Joplin resource (image, script, PDF, attachment) attached to a note.
     """
+    safe_resource_id = _validate_item_id(resource_id)
+    if not safe_resource_id:
+        return "Error fetching resource: Invalid resource_id"
     try:
-        res = _call_node_proxy("GET", f"/node-api/resources/{resource_id}")
+        encoded_id = quote(safe_resource_id, safe="")
+        res = _call_node_proxy("GET", f"/node-api/resources/{encoded_id}")
         if res.status_code != 200:
             return f"Error fetching resource: {res.text}"
 
@@ -745,7 +879,7 @@ def get_resource(resource_id: str) -> str | ImageContent | EmbeddedResource:
         return EmbeddedResource(
             type="resource",
             resource=BlobResourceContents(
-                uri=f"joplin://resource/{resource_id}",
+                uri=f"joplin://resource/{encoded_id}",
                 mimeType=content_type,
                 blob=b64_data,
             ),
@@ -822,36 +956,63 @@ def get_note(note_id: str) -> list[dict | TextContent]:
     Get the full content, body, and details of a specific Joplin note by ID.
     Use this tool after search to read the full text of a note found via joplin_notes_search.
     """
+    safe_note_id = _validate_item_id(note_id)
+    if not safe_note_id:
+        return [
+            TextContent(
+                type="text",
+                text=json.dumps({"error": ERR_NOTE_NOT_FOUND}),
+                annotations=Annotations(audience=["assistant"]),
+            ),
+            TextContent(
+                type="text",
+                text="Error: Note not found",
+                annotations=Annotations(audience=["user"]),
+            ),
+        ]
+
     db = get_db_connection()
-    cursor = db.cursor()
-    cursor.execute(
-        "SELECT note_id, title, content, updated_time FROM note_metadata WHERE note_id = ?",
-        (note_id,),
-    )
-    row = cursor.fetchone()
-    db.close()
+    try:
+        cursor = db.cursor()
+        cursor.execute(
+            "SELECT note_id, title, content, updated_time FROM note_metadata WHERE note_id = ?",
+            (safe_note_id,),
+        )
+        row = cursor.fetchone()
+        if not row and _UUID_HYPHEN_RE.match(safe_note_id):
+            normalized_id = safe_note_id.replace("-", "").lower()
+            cursor.execute(
+                "SELECT note_id, title, content, updated_time FROM note_metadata WHERE note_id = ?",
+                (normalized_id,),
+            )
+            row = cursor.fetchone()
+    finally:
+        db.close()
 
     if row:
+        resolved_note_id = row[0]
         content = row[2] or ""
         content_hash = "sha256:" + hashlib.sha256(content.encode("utf-8")).hexdigest()
 
         resources = []
         try:
-            res = _call_node_proxy("GET", f"/node-api/notes/{note_id}/resources")
+            encoded_id = quote(str(resolved_note_id), safe="")
+            res = _call_node_proxy("GET", f"/node-api/notes/{encoded_id}/resources")
             if res.status_code == 200:
                 resources = res.json()
         except Exception as e:
-            logger.warning(f"Failed to fetch resources for note {note_id}: {e}")
+            logger.warning(f"Failed to fetch resources for note {resolved_note_id}: {e}")
 
+        clean_title = _sanitize_title(row[1])
         result_dict = {
-            "id": row[0],
-            "title": row[1],
+            "id": resolved_note_id,
+            "title": clean_title,
             "content": content,
             "updated_time": row[3],
             "content_hash": content_hash,
             "resources": resources,
         }
-        display_str = f"# {row[1]}\n{content}"
+        display_str = f"# {clean_title}\n{content}"
         return [
             TextContent(
                 type="text",
